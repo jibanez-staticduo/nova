@@ -1,0 +1,30 @@
+# El pod del cerebro (INFRA-1382): el CLI de Claude y el daemon que lo pone detrás de `POST /pensar`
+# (nova/cerebrod.py). No lleva modelos ni credenciales: el LLM y las herramientas están en el motor, y la red del pod
+# no deja hablar con nadie más (k8s/base/network-cerebro.yaml).
+#
+# Pinned a mano: 2.1.325 es la versión con la que se midió el spike (flags, stream-json y los 0 control_request).
+# Subirla es cambiar el comportamiento del modo agente: se sube con una prueba en vivo, no de rebote.
+FROM node:22-slim AS cli
+ARG CLAUDE_CLI_VERSION=2.1.325
+RUN npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSION}"
+
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+COPY requirements.txt /app/requirements.txt
+# upgrade: la puerta Trivy de la release bloquea HIGH con arreglo publicado (zlib1g, 09-11)
+# openssl (DGX-2073): CVE-2026-107494 y CVE-2026-124709 HIGH en libssl3t64/openssl/openssl-provider-legacy
+# 3.5.9-1~deb13u1, corregidos en 3.5.10-1~deb13u1. La capa `apt-get upgrade` se cachea con el mismo FROM y dejaba el
+# openssl viejo (el mismo trap de zlib1g, DGX-2052); nombrar los paquetes fuerza la capa nueva y fija el arreglo.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends openssl libssl3t64 openssl-provider-legacy && rm -rf /var/lib/apt/lists/*
+RUN pip install -r /app/requirements.txt && useradd -u 1000 -m nova
+# Solo el paquete del CLI: `/usr/local/lib/node_modules` trae además el npm de la imagen (pacote, sigstore,
+# brace-expansion …), que la puerta Trivy bloquea y el pod no usa (medido en la release v0.1.38).
+COPY --from=cli /usr/local/lib/node_modules/@anthropic-ai/claude-code /usr/local/lib/node_modules/@anthropic-ai/claude-code
+COPY --from=cli /usr/local/bin/node /usr/local/bin/node
+# El paquete 2.1.325 trae el CLI como binario nativo en bin/claude.exe (cli.js ya no existe; medido el 19-11).
+RUN ln -sf /usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/local/bin/claude
+COPY nova /app/nova
+WORKDIR /app
+USER 1000
+EXPOSE 8090
+CMD ["python", "-m", "nova.cerebrod"]

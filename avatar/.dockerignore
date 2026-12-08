@@ -1,0 +1,7 @@
+# El contexto de build (avatar/) solo necesita Dockerfile, caras/, ditto.py y servidor.py.
+Dockerfile
+.dockerignore
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/

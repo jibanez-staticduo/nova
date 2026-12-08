@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # DGX-2065: publicar sin subir un tag (mesa release, que no tiene manos de git).
+  # `version` es obligatorio a propósito: en un dispatch github.ref_name es el
+  # nombre de la rama, y un tag con ese nombre publicaría una imagen equivocada.
+  # Con tag push el input no existe y gana github.ref_name, como hasta ahora.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Image tag to publish (required when dispatched by hand)
+        required: true
+        type: string
+
+# id-token: lo pide reusable-release para firmar las imágenes (sin él, startup_failure)
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: pocharlies-org/k8s-gitops-pocharlies/.github/workflows/reusable-release.yml@2971bdb68167a7d5780cfb2ea538f57114eeddfb  # la plantilla exige SHA inmutable
+    with:
+      runner: arc-k8s
+      version: ${{ inputs.version || github.ref_name }}
+      # 60m y no el defecto de 30m: el build en frío de nova-avatar (torch/TensorRT) re-instala
+      # todas las ruedas y pasaba de 30m en v0.1.47 y v0.1.48 (exit 124, DGX-2052).
+      docker_build_timeout: 60m
+      images: |
+        [
+          {"name":"nova","context":".","dockerfile":"Dockerfile"},
+          {"name":"nova-meet","context":"meet","dockerfile":"meet/Dockerfile"},
+          {"name":"nova-avatar","context":"avatar","dockerfile":"avatar/Dockerfile"},
+          {"name":"nova-cerebro","context":".","dockerfile":"Dockerfile.cerebro"}
+        ]
+    secrets: inherit

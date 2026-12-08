@@ -1,0 +1,457 @@
+# Nova (INFRA-1219): el servicio (API de sesiones + websocket de adaptadores + motor) y el permiso para crear los
+# pods de reunión. Una réplica a propósito: las sesiones viven en memoria del proceso.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nova
+---
+# Solo pods de su namespace: crea y borra los `nova-meet-<sesión>`, los `nova-cerebro-<sesión>` y el `nova-login`.
+# Los servicios: el pod del cerebro se alcanza por el DNS de su servicio headless (INFRA-1382); no hace falta leerlos.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nova-pods
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, delete, get, list]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nova-pods
+subjects:
+  - kind: ServiceAccount
+    name: nova
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nova-pods
+---
+# Los perfiles (INFRA-1250): el ConfigMap vivo `nova-perfiles` lo crea Nova con la semilla de la imagen y lo
+# reescribe su API /perfiles. `create` no se puede acotar por nombre; leer y cambiar, solo ese. Nunca borrarlo.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nova-perfiles
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [nova-perfiles]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nova-perfiles
+subjects:
+  - kind: ServiceAccount
+    name: nova
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nova-perfiles
+---
+# La key LiteLLM `nova` (residente con prioridad -30 y salto a Alibaba, SC-5043; propia desde INFRA-1251). La escribe security.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: nova-litellm
+spec:
+  refreshPolicy: OnChange
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: onepassword-connect
+  target:
+    name: nova-litellm
+  data:
+    - secretKey: credential
+      remoteRef:
+        key: nova-litellm
+        property: credential
+---
+# Tokens de los dos canales que no son del clúster: el backend del MCP (lo presenta AgentGateway) y el canal del
+# adaptador telefónico del x86. Los genera security en 1Password; sin ellos, los dos canales cierran.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: nova-tokens
+spec:
+  refreshPolicy: OnChange
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: onepassword-connect
+  target:
+    name: nova-tokens
+  data:
+    - secretKey: mcp
+      remoteRef:
+        key: nova-tokens
+        property: mcp
+    - secretKey: telefono
+      remoteRef:
+        key: nova-tokens
+        property: telefono
+---
+# INFRA-1245: client_secret de los clients Keycloak de Nova, uno por fuente (veredicto de security INFRA-1248). Los
+# genera Keycloak (k8s-infra-pocharlies#483) y security los vuelca al ítem agentgateway-prod (RUNBOOK §22).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: nova-herramientas
+spec:
+  refreshPolicy: OnChange
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: onepassword-connect
+  target:
+    name: nova-herramientas
+  data:
+    - secretKey: NOVA_SECRETO_NOVA_ATLASSIAN
+      remoteRef:
+        key: agentgateway-prod
+        property: nova_atlassian_client_secret
+    - secretKey: NOVA_SECRETO_NOVA_HINDSIGHT_TIENDA
+      remoteRef:
+        key: agentgateway-prod
+        property: nova_hindsight_tienda_client_secret
+    - secretKey: NOVA_SECRETO_NOVA_HINDSIGHT_CLAUDE_PERSONAL
+      remoteRef:
+        key: agentgateway-prod
+        property: nova_hindsight_claude_personal_client_secret
+    - secretKey: NOVA_SECRETO_NOVA_HINDSIGHT_PERSONAL
+      remoteRef:
+        key: agentgateway-prod
+        property: nova_hindsight_personal_client_secret
+    - secretKey: NOVA_SECRETO_NOVA_HINDSIGHT_EMPRESA
+      remoteRef:
+        key: agentgateway-prod
+        property: nova_hindsight_empresa_client_secret
+---
+# INFRA-1382 C9: la credencial de `ruta: claude` (INFRA-1382 spec, PR 5). Es la virtual key de LiteLLM de Nova
+# restringida al grupo `claude-*` y con `claude_accounts` a una sola cuenta (precedente DGX-1218). La crea security y
+# escribe el ítem `nova-claude` por 1password-admin; aquí solo se lee.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: nova-claude
+spec:
+  refreshPolicy: OnChange
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: onepassword-connect
+  target:
+    name: nova-claude
+  data:
+    - secretKey: api_key
+      remoteRef:
+        key: nova-claude
+        property: api_key
+---
+# Guardarraíles de llamada. Lista vacía = no se llama a nadie.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nova-config
+data:
+  NOVA_NUMEROS_PERMITIDOS: "+34600000001"  # número de prueba que dio Dani (INFRA-1225)
+  NOVA_MINUTOS_DIA: "60"
+  # INFRA-1245: smoke de PR (scripts/smoke.py) — persona «probador» + guion. El smoke es bot contra bot en una sala
+  # propia de Nova (README «Smoke»); sin humano no hay quien admita en salas ajenas con sala de espera.
+  NOVA_PROBADOR: "1"
+  # INFRA-1277: la cara realista; el control se la da solo a las reuniones con avatar "3d" (INFRA-1286) y, si no contesta u otra reunión la tiene, robot
+  NOVA_AVATAR_WS: "ws://nova-avatar.nova.svc.cluster.local:8090/ws"
+  # INFRA-1382: el modo agente (un Claude CLI en su pod, con escritura confirmada en voz) se enciende AQUÍ, con las
+  # cuatro condiciones de security aplicadas (regla aditiva en el gateway, grant del rol acotado, sin `agentgateway-write`
+  # pelado y la escritura real de `jira-agent-nova` verificada el 21-11) y el pin de nova-cerebro puesto. Apagarlo no
+  # borra el código: es la llave.
+  NOVA_MODO_AGENTE: "1"
+---
+# Clave LUKS del volumen cifrado nova-perfil: la StorageClass longhorn-encrypted lee un Secret con el MISMO nombre
+# que el PVC. CreatedOnce + Orphan/Retain: rotarla o borrarla dejaría el volumen ilegible.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: nova-perfil
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  refreshPolicy: CreatedOnce
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: onepassword-connect
+  target:
+    name: nova-perfil
+    creationPolicy: Orphan
+    deletionPolicy: Retain
+  data:
+    - secretKey: CRYPTO_KEY_VALUE
+      remoteRef:
+        key: nova-perfil-crypto
+        property: CRYPTO_KEY_VALUE
+    - secretKey: CRYPTO_KEY_PROVIDER
+      remoteRef:
+        key: nova-perfil-crypto
+        property: CRYPTO_KEY_PROVIDER
+---
+# La sesión de Google de Nova (perfil de Chrome). Es una credencial: volumen cifrado. Lo monta en escritura solo el
+# pod `nova-login`; los de reunión, en lectura, y copian el perfil a su /tmp.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nova-perfil
+  labels:
+    # SC-6248: copia diaria del contenido a OVH por Longhorn (RecurringJob `daily-backup`, retain 14). El volumen
+    # vive desmontado (lo montan pods efímeros) y el backup de un volumen cifrado sale en ciphertext LUKS: se
+    # restaura con el mismo Secret que materializa el ExternalSecret de arriba. Con `source=enabled` Longhorn
+    # sincroniza estos labels al Volume, así que cubren también el volumen ya existente. Detalle y restauración,
+    # en ARCHITECTURE.md («Copia de seguridad del perfil»).
+    recurring-job.longhorn.io/source: "enabled"
+    recurring-job-group.longhorn.io/daily-backup: "enabled"
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: longhorn-encrypted
+  resources:
+    requests:
+      storage: 1Gi
+---
+# La clave de LUKS del volumen de la segunda cuenta: `longhorn-encrypted` busca un Secret con el MISMO nombre que el
+# PVC (`${pvc.name}`), así que cada volumen trae el suyo (medido el 18-11: sin él, `ProvisioningFailed … secret not found`).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: nova-perfil-demo
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  refreshPolicy: CreatedOnce
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: onepassword-connect
+  target:
+    name: nova-perfil-demo
+    creationPolicy: Orphan
+    deletionPolicy: Retain
+  data:
+    - secretKey: CRYPTO_KEY_VALUE
+      remoteRef:
+        key: nova-perfil-crypto
+        property: CRYPTO_KEY_VALUE
+    - secretKey: CRYPTO_KEY_PROVIDER
+      remoteRef:
+        key: nova-perfil-crypto
+        property: CRYPTO_KEY_PROVIDER
+---
+# La segunda cuenta (`kube.pvc_de`). Un volumen cifrado por cuenta porque el de LUKS se abre una sola vez: así dos
+# reuniones a la vez pueden correr, una por cuenta. Mismo cifrado y mismas reglas que `nova-perfil`.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nova-perfil-demo
+  labels:
+    # SC-6248: igual que `nova-perfil` (ver su bloque y ARCHITECTURE.md).
+    recurring-job.longhorn.io/source: "enabled"
+    recurring-job-group.longhorn.io/daily-backup: "enabled"
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: longhorn-encrypted
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nova
+  labels:
+    app.kubernetes.io/name: nova
+spec:
+  selector:
+    app.kubernetes.io/name: nova
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: mcp
+      port: 3020
+      targetPort: mcp
+    - name: guardia  # el guard del modo agente: lo único a lo que habla el pod nova-cerebro (INFRA-1382)
+      port: 3030
+      targetPort: guardia
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nova
+  labels:
+    app.kubernetes.io/name: nova
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nova
+  template:
+    metadata:
+      annotations:
+        # sube al cambiar nova-config: el envFrom solo se lee al arrancar, y así ArgoCD reinicia el pod
+        nova/config: "5"
+      labels:
+        app.kubernetes.io/name: nova
+    spec:
+      serviceAccountName: nova
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: [ubuntu]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nova
+          image: registry.local/homelab/nova:latest
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: guardia  # el guard y el relay del LLM del pod cerebro (nova/guardia.py, INFRA-1382)
+              containerPort: 3030
+          env:
+            - name: NOVA_MEET_IMAGE
+              value: registry.local/homelab/nova-meet:latest
+            # el CLI de Claude del modo agente; vacía = no hay modo agente (409 en POST /sesiones). La pinea el overlay.
+            - name: NOVA_CLI_IMAGE
+              value: registry.local/homelab/nova-cerebro:latest
+            - name: NOVA_LLM_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: nova-litellm
+                  key: credential
+                  optional: true   # sin la key arranca igual; el LLM falla hasta que security la escriba
+            - name: NOVA_TELEFONO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: nova-tokens
+                  key: telefono
+                  optional: true
+          envFrom:
+            - configMapRef:
+                name: nova-config
+            - secretRef:
+                name: nova-herramientas
+                optional: true   # INFRA-1245: client_secret por fuente; sin él, Nova solo ofrece la búsqueda web
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+        - name: mcp
+          image: registry.local/homelab/nova:latest
+          command: ["python", "-m", "nova.mcp"]
+          ports:
+            - name: mcp
+              containerPort: 3020
+          env:
+            - name: NOVA_MCP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: nova-tokens
+                  key: mcp
+                  optional: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: mcp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+---
+# INFRA-1249: Nova solo escucha a quien tiene que escuchar (el panel del dashboard lee GET /sesiones).
+# Etiquetas comprobadas en vivo (10-11): el backend del dashboard lleva app=dgx-dashboard-backend en el ns
+# control-nexus; los pods de reunión llevan app.kubernetes.io/name: nova-meet (nova/kube.py); los ns se
+# seleccionan por la etiqueta kubernetes.io/metadata.name (agentgateway, control-nexus).
+# Desde el nodo ubuntu (100.64.0.10: el adaptador telefónico nova-telefono corre en el host) el tráfico a un pod
+# del mismo nodo puede salir con la IP del nodo o con la del puente cni0 (10.42.0.1) según el ruteo, así que los
+# dos ipBlock van juntos. Y las sondas readiness/liveness del kubelet también nacen en el nodo: sin estas dos
+# líneas el pod no pasa de no-ready (el contenedor mcp sondea su 3020, el principal su 8080).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nova
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nova
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: 8080
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: control-nexus
+          podSelector:
+            matchLabels:
+              app: dgx-dashboard-backend
+        - podSelector:  # propio ns (nova): los pods de reunión hablan con el motor por ws
+            matchLabels:
+              app.kubernetes.io/name: nova-meet
+        - ipBlock:
+            cidr: 100.64.0.10/32  # nodo ubuntu: nova-telefono en el host + sondas del kubelet
+        - ipBlock:
+            cidr: 10.42.0.1/32      # puente cni0: el mismo tráfico cuando sale con la IP del bridge
+    - ports:
+        - port: 3020
+          protocol: TCP
+      from:
+        # el MCP de Nova solo lo llama AgentGateway; la sonda del kubelet no necesita ipBlock (security, como en
+        # atlassian-mcp)
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agentgateway
+    - ports:
+        - port: 3030
+          protocol: TCP
+      from:
+        # el guard del modo agente (INFRA-1382): lo llama solo el pod del cerebro, y es su única salida. Por 8080 no
+        # pasa: el cerebro no puede crear sesiones, cambiar perfiles ni leer el historial de otra sesión.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nova-cerebro

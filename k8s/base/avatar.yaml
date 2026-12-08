@@ -1,0 +1,126 @@
+# nova-avatar (INFRA-1277): la cara realista de Nova en Meet (Ditto TensorRT) en la RTX 3080 Ti del nodo ubuntu.
+# Una reunión a la vez (la tarjeta da para un avatar a 25 fps); las demás siguen con el robot 2D de meet/ext/avatar.js.
+# GPU compartida como stt-turbo: runtimeClass nvidia SIN pedir nvidia.com/gpu (eso serializaría con ComfyUI). Para el
+# árbitro (dgx-infra services/dashboard/gpu_arbiter.py) es un residente del pool rtx: un acquire exclusivo de la RTX
+# lo escala a 0 y el release lo devuelve; mientras, las reuniones caen al robot sin cortar la voz.
+# La VRAM (~2,7 GiB) solo se ocupa durante reuniones: el proceso de Ditto se carga con la primera y se descarga
+# tras AVATAR_INACTIVO_S sin ninguna (ComfyUI vive en la misma tarjeta con --reserve-vram 5.5).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nova-avatar
+  labels:
+    app.kubernetes.io/name: nova-avatar
+    gpu.dgx-infra/role: resident
+    gpu.dgx-infra/pool: rtx
+  annotations:
+    gpu.dgx-infra/mem-cost-gib: "3"
+    gpu.dgx-infra/eviction-policy: exclusive-only
+spec:
+  replicas: 1
+  # El default (600 s) es más corto que bajar la imagen: 4,56 GB comprimidos en 11 capas, y una capa nueva se baja
+  # entera. Medido el 05-12 (SC-7263): dos deploys seguidos tardaron 36 y 28 min en arrancar el contenedor en
+  # `ubuntu`, y cada uno saltó KubeDeploymentRolloutStuck sobre un rollout sano. 45 min, como las cargas de modelo
+  # de dgx-infra; una versión realmente rota sigue avisando, a los 45 min.
+  progressDeadlineSeconds: 2700
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: nova-avatar
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: nova-avatar
+    spec:
+      # SIN `priorityClassName: preemptible` (SC-6779): era el único pod con prioridad < 0 de `ubuntu`, así que cada
+      # runner de CI (prioridad 0) que entraba lo desalojaba — 5 veces en 30 min y 40 min de reunión sin avatar. Sigue
+      # cediendo a las clases críticas y al árbitro de la RTX, que lo desescala por réplicas.
+      # `resident` (SC-6780): valor 0 (los runners ya no lo ven como víctima: solo se precorta por debajo) y
+      # preemptionPolicy Never (tampoco precorta él a los pods de reunión, clase `preemptible`, al recrearse). Su
+      # degradación diseñada es el acquire exclusivo del árbitro, no la preemption del scheduler.
+      priorityClassName: resident
+      runtimeClassName: nvidia
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: ubuntu
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: avatar
+          image: registry.local/homelab/nova-avatar:latest
+          ports:
+            - name: ws
+              containerPort: 8090
+          env:
+            - { name: NVIDIA_VISIBLE_DEVICES, value: "all" }
+            - { name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility" }
+            - { name: AVATAR_INACTIVO_S, value: "300" }
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: ws
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: ws
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+            limits:
+              memory: 8Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            - { name: shm, mountPath: /dev/shm }  # las colas entre el servidor y el proceso de Ditto
+      volumes:
+        - { name: tmp, emptyDir: {} }
+        - { name: shm, emptyDir: { medium: Memory, sizeLimit: 256Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nova-avatar
+  labels:
+    app.kubernetes.io/name: nova-avatar
+spec:
+  selector:
+    app.kubernetes.io/name: nova-avatar
+  ports:
+    - name: ws
+      port: 8090
+      targetPort: ws
+---
+# Solo le hablan los pods de reunión. Las sondas del kubelet nacen en el nodo (ver la NetworkPolicy `nova`).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nova-avatar
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nova-avatar
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: 8090
+          protocol: TCP
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nova-meet
+        - ipBlock:
+            cidr: 100.64.0.10/32  # nodo ubuntu: sondas del kubelet
+        - ipBlock:
+            cidr: 10.42.0.1/32      # puente cni0: el mismo tráfico con la IP del bridge

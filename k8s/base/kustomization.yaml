@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - priorityclass-resident.yaml  # SC-6780: el avatar deja de ser víctima de los runners y verdugo de las reuniones
+  - manifest.yaml
+  - avatar.yaml
+  - network-cerebro.yaml  # la red del pod del cerebro (INFRA-1382): solo habla con el motor
+# Los perfiles de Nova (k8s/base/perfiles/) NO se despliegan desde aquí: son la semilla que va en la imagen. El
+# ConfigMap vivo `nova-perfiles` lo escribe la API de Nova (panel del DGX dashboard); editar estos YAML no cambia
+# nada desplegado (INFRA-1250).

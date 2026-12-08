@@ -1,0 +1,28 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: nova
+resources:
+  - ../../base
+# El pin de las imágenes va junto: el servicio lanza la de reunión que dice NOVA_MEET_IMAGE, el pod del cerebro la de
+# NOVA_CLI_IMAGE (INFRA-1382), y el puente de esa reunión habla con el nova-avatar de la misma versión (INFRA-1277).
+images:
+  - name: registry.local/homelab/nova
+    newTag: v0.1.51
+    digest: sha256:a63e1d7b3e59ee94ae6b1aff926c0c4c7f30647fb30899c8dd46926ea8e20302
+  # DGX-2065: las cuatro imágenes al release v0.1.51 (run 47496808204), que trae openssl 3.5.10-1~deb13u1
+  # (fix CVE-2026-107494 / CVE-2026-124709, DGX-2073). Tag y digest juntos; el guard tests/test_pines_prod.py
+  # no deja volver a un tag ci-*.
+  - name: registry.local/homelab/nova-avatar
+    newTag: v0.1.51
+    digest: sha256:a229aef55317054fcd86f7263fc1ae23edb5119910463567056c3ba7779dd6eb
+patches:
+  - target:
+      kind: Deployment
+      name: nova
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: registry.local/homelab/nova-meet:v0.1.51@sha256:e7977aaea339804c6e421544ef310b3d8b2d235986d3ff4811b1c18f9da4b11f
+      - op: replace
+        path: /spec/template/spec/containers/0/env/1/value
+        value: registry.local/homelab/nova-cerebro:v0.1.51@sha256:11304474cc4486d8e269b9a4e481f9c767bbd7fe5b866c2cb27b29a7cd9c1174
