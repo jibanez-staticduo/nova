@@ -1,0 +1,41 @@
+# El pod del cerebro (INFRA-1382): la topología que firmó security (INFRA-1386) hecha red.
+#
+# Entra solo el motor (le llega el turno y se lleva las frases). Sale solo hacia el motor: el guard, que es donde está
+# el consentimiento hablado, y el DNS del clúster para resolver su nombre de servicio. Nada más. Con esto el gate no es
+# una promesa del CLI: aunque el proceso del modelo quisiera escribir por su cuenta, no tiene por dónde llegar a
+# ninguna fuente — las credenciales, además, tampoco están en el pod (kube.pod_cerebro).
+#
+# Sin sonda de lectura: el motor no espera a que esté listo (lo intenta y ya), y el servicio publica direcciones no
+# ready, así que añadir una sonda obligaría a abrir la entrada al nodo por nada.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nova-cerebro
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: nova-cerebro
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:  # el motor (nova): es quien le manda el turno y quien escucha las frases
+            matchLabels:
+              app.kubernetes.io/name: nova
+      ports:
+        - port: 8090
+          protocol: TCP
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: nova
+      ports:
+        - port: 3030  # el guard: las herramientas de la sesión y el relay del LLM
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system  # CoreDNS: sin esto no resuelve nova.nova.svc.cluster.local
+      ports:
+        - port: 53
+          protocol: UDP

@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "voz-duplex meet bot",
+  "version": "0.1",
+  "description": "Nova en Google Meet: entra, avisa al puente local por websocket y pone la cámara del avatar.",
+  "content_scripts": [{
+    "matches": ["https://meet.google.com/*"],
+    "js": ["avatar.js", "bot.js"],
+    "run_at": "document_start",
+    "world": "MAIN"
+  }]
+}

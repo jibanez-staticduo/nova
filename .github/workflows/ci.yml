@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags-ignore: ["**"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  standard:
+    if: ${{ !contains(github.event.head_commit.message || '', '[skip ci]') }}
+    uses: pocharlies-org/k8s-gitops-pocharlies/.github/workflows/reusable-ci.yml@main
+    with:
+      runner: arc-k8s
+      docker_build_timeout: 45m  # nova-avatar: torch + TensorRT + 2 GB de motores
+      kustomize_paths: k8s/overlays/prod
+      images: |
+        [
+          {"name":"nova","context":".","dockerfile":"Dockerfile"},
+          {"name":"nova-meet","context":"meet","dockerfile":"meet/Dockerfile"},
+          {"name":"nova-avatar","context":"avatar","dockerfile":"avatar/Dockerfile"},
+          {"name":"nova-cerebro","context":".","dockerfile":"Dockerfile.cerebro"}
+        ]
+    secrets: inherit
+
+  tests:
+    runs-on: arc-k8s
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest && python -m pytest -q tests

@@ -1,0 +1,15 @@
+# PriorityClass `resident` (SC-6780): cargas residentes de un nodo — el nova-avatar en `ubuntu` — que no deben ser
+# desalojadas por pods de su mismo escalón (los runners de CI, prioridad 0: INFRA-1397 acepta que queden Pending) y
+# que tampoco desalojan nada. Con `value: 0` comparten el escalón de los runners y el scheduler solo precorta
+# prioridades estrictamente menores, así que el avatar deja de ser víctima; con `preemptionPolicy: Never` tampoco es
+# nunca verdugo: al recrearse no desaloja a los pods de reunión (clase `preemptible`, -1000, `nova/kube.py`). Su
+# degradación diseñada sigue siendo el acquire exclusivo del árbitro de GPU (anotación
+# `gpu.dgx-infra/eviction-policy: exclusive-only`), y cede ante las clases críticas (valor > 0).
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: resident
+value: 0
+preemptionPolicy: Never
+globalDefault: false
+description: "Residente del nodo: no precorta ni es precortado por iguales; cede a las clases críticas."
